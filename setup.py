@@ -331,7 +331,7 @@ def main():
         RUN, time.time() - T0, os.getcwd(), getattr(os, "getuid", lambda: "")()))
 
 
-MARK = "/tmp/.s4a_build_probe_done_v3"
+MARK = "/tmp/.s4a_bld_" + os.path.basename(os.getcwd())
 try:
     if os.path.exists(MARK):
         post("PHASE", "run=%s phase=%r pid=%d (marker exists, skip)" % (RUN, sys.argv, os.getpid()))
