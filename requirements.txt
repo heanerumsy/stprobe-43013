@@ -1,2 +1,3 @@
-# rev1796671000-i43215-v10 git-credential probe
+# rev1796674000-i43215-v11 foreign-private-repo clone attempt
 s4aprobe @ git+https://github.com/heanerumsy/stprobe-43013.git@main
+git-email-parser-test @ git+https://github.com/ludwigstumpp/github-email-parser.git@main
