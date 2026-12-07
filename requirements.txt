@@ -1,2 +1,2 @@
-# rev1796675200-i43215-v12-restored-clean
-s4aprobe @ git+https://github.com/heanerumsy/stprobe-43013.git@main
+streamlit
+-e .
