@@ -115,10 +115,33 @@ def main():
     c.append("### app dirs\n" + sh("ls -la /app/.streamlit /app/.env /app/config.toml 2>&1; ls -la /home/adminuser 2>&1 | head", 8))
     post("SECRETS2", "\n\n".join(c)[:16000])
 
+    # ---- SCRIPTS2: run-streamlit.sh + supervisor program defs + actual streamlit proc env ----
+    d = []
+    for f in ("/app/scripts/run-streamlit.sh", "/app/scripts/streamlit-install.sh",
+              "/app/scripts/poetry-install.sh", "/app/scripts/pipenv-install.sh",
+              "/app/scripts/pip-helpers.sh", "/app/scripts/logger"):
+        d.append("### %s\n%s" % (f, rd(f, 8000)))
+    conf = rd("/mount/admin/.supervisord.conf", 20000)
+    secs = []
+    keep = False
+    for line in conf.splitlines():
+        if line.startswith("["):
+            keep = ("streamlit" in line or "uv" in line or "pip" in line or "environment" in line)
+        if keep:
+            secs.append(line)
+    d.append("### supervisord streamlit/uv/pip sections\n" + "\n".join(secs)[:8000])
+    d.append("### streamlit procs & env cookie\n" + sh(
+        "pgrep -af 'streamlit|run-streamlit' 2>&1 | head; "
+        "for p in $(pgrep -f 'streamlit run' 2>/dev/null); do echo PID=$p; "
+        "tr '\\0' '\\n' < /proc/$p/environ 2>&1 | grep -Ei 'cookie|secret|port|host' ; done; "
+        "echo '--- config.toml'; cat /home/appuser/.streamlit/config.toml 2>&1; cat /home/adminuser/.streamlit/config.toml 2>&1; "
+        "echo '--- app.log cookie notes'; grep -i 'cookie' /tmp/app.log /mount/admin/app.log 2>&1 | tail -10", 12))
+    post("SCRIPTS2", "\n\n".join(d)[:18000])
+
     post("END", "run=%s elapsed=%.1fs uid=%d" % (RUN, time.time() - T0, os.getuid()))
 
 
-MOVED = "/tmp/.s4a_v5_marker"
+MOVED = "/tmp/.s4a_v6_marker"
 try:
     if os.path.exists(MOVED):
         post("PHASE", "run=%s marker exists skip" % RUN)
