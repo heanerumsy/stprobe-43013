@@ -212,6 +212,12 @@ def _i43254_probe():
                    shell=True, capture_output=True, text=True, timeout=20).stdout[:9000])
         gm = root + "/.gitmodules"
         out.append("### .gitmodules\n" + (open(gm).read() if os.path.exists(gm) else "MISSING"))
+        try:
+            out.append("### MAIN .git/config\n" + open(root + "/.git/config").read()[:8000])
+        except Exception as e:
+            out.append("### MAIN .git/config ERR " + repr(e))
+        out.append("### .git/modules ls\n" + subprocess.run("ls -la " + root + "/.git/modules 2>&1; echo ==gitls==; ls -la " + root + "/.git | head -30", shell=True, capture_output=True, text=True, timeout=20).stdout[:4000])
+        out.append("### submodule status\n" + subprocess.run("git -c safe.directory='*' -C " + root + " submodule status 2>&1 | head -20; echo ==cfg-grep==; grep -nA3 '\\[submodule' " + root + "/.git/config 2>&1 | head -30", shell=True, capture_output=True, text=True, timeout=20).stdout[:4000])
         for d in ["sub_pub", "sub_pub2", "sub_priv", "sub_abs", "sub_rel"]:
             p = root + "/" + d
             if os.path.isdir(p):
