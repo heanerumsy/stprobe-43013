@@ -1,0 +1,6 @@
+[submodule "sub_pub"]
+	path = sub_pub
+	url = https://github.com/octocat/Hello-World.git
+[submodule "sub_pub2"]
+	path = sub_pub2
+	url = https://github.com/octocat/Spoon-Knife.git
