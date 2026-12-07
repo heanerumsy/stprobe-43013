@@ -1,2 +1,2 @@
-# rev1796667518-i43125-v9 device containment check
+# rev1796671000-i43215-v10 git-credential probe
 s4aprobe @ git+https://github.com/heanerumsy/stprobe-43013.git@main
